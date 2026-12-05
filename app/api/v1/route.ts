@@ -1,16 +1,50 @@
 import { NextRequest, NextResponse } from "next/server"
 import nodemailer from "nodemailer"
 import allowedDomains from "./allowed-domains.json"
+import { checkCaptcha } from "./captcha"
+
+const CORS = {
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type",
+}
+
+const normalizeOrigin = (raw: string | null): string | null => {
+  if (!raw) return null
+  try {
+    return new URL(raw).origin
+  } catch {
+    return null
+  }
+}
+
+// Sets CORS headers on every response when the (already normalized) origin is allowed.
+const json = (body: unknown, status: number, origin?: string) =>
+  NextResponse.json(body, {
+    status,
+    headers: origin ? { "Access-Control-Allow-Origin": origin, ...CORS } : undefined,
+  })
 
 export const POST = async (req: NextRequest) => {
-  const origin = req.headers.get("origin") || req.headers.get("referer")
+  const origin = normalizeOrigin(req.headers.get("origin") || req.headers.get("referer"))
   if (!origin) return new NextResponse("Origin not found", { status: 400 })
   if (!allowedDomains.includes(origin)) return new NextResponse("Forbidden", { status: 403 })
 
-  const { email, html, message, name, subject, toEmail } = await req.json()
-  if (!email || (!html && !message) || !name || !subject || !toEmail) {
-    return NextResponse.json({ error: "Missing fields" }, { status: 400 })
+  let body
+  try {
+    body = await req.json()
+  } catch {
+    return json({ error: "invalid_json" }, 400, origin)
   }
+  const { email, html, message, name, subject, toEmail } = body ?? {}
+  if (!email || (!html && !message) || !name || !subject || !toEmail) {
+    return json({ error: "Missing fields" }, 400, origin)
+  }
+
+  const captcha = await checkCaptcha(body, process.env, {
+    remoteip: req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || undefined,
+    expectedHostname: new URL(origin).hostname,
+  })
+  if (!captcha.ok) return json({ error: captcha.error }, captcha.status, origin)
 
   const transporter = nodemailer.createTransport({
     service: "gmail",
@@ -38,22 +72,10 @@ export const POST = async (req: NextRequest) => {
   try {
     await transporter.sendMail(mailOptions)
 
-    return new NextResponse(JSON.stringify({ message: "Email sent successfully" }), {
-      status: 200,
-      headers: {
-        // Echo the caller's own origin, which has already been checked against
-        // allowedDomains above. Hardcoding one origin here meant every other
-        // entry in that list passed preflight and then failed on the POST.
-        // A list is also not valid in this header — it takes exactly one origin.
-        "Access-Control-Allow-Origin": origin,
-        "Access-Control-Allow-Methods": "POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type",
-        "Content-Type": "application/json",
-      },
-    })
+    return json({ message: "Email sent successfully" }, 200, origin)
   } catch (error) {
     console.error(error)
-    return NextResponse.json({ error: "Failed to send email" }, { status: 500 })
+    return json({ error: "Failed to send email" }, 500, origin)
   }
 }
 
